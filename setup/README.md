@@ -39,7 +39,12 @@ the connector for Claude.
 If it stops, read the message and run it again. It continues where it stopped.
 
 **"Oracle has no free server available right now"** is common and not your
-fault. Run the script again a few hours later, as often as you like.
+fault. Run the script again a few hours later, or let it try every 5 minutes
+while Cloud Shell stays open:
+
+```
+setup/oracle.sh --keep-trying
+```
 
 ## Update
 

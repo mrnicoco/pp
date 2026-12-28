@@ -11,6 +11,7 @@ Usage: setup/oracle.sh [option]
 
   (no option)          Create the podcast, or update it to the current code
   --check              Only create the two storage buckets and test them
+  --keep-trying        Same, but if no free server is available, try every 5 minutes
   --new-password       Also choose a new password, and sign everyone out
   --rebuild-server     Replace the server with a new one. Episodes are kept
   --server-log         Show the server's startup messages, to find a problem
@@ -542,10 +543,20 @@ make_server() {
     for shape in "${free_shapes[@]}"; do
       if launch "$shape"; then break; fi
     done
+    if [[ -z $server && $mode == --keep-trying ]]; then
+      note "Trying again every 5 minutes. Keep this window open, or press Ctrl+C to stop."
+      while [[ -z $server ]]; do
+        sleep 300
+        for shape in "${free_shapes[@]}"; do
+          if launch "$shape" >/dev/null; then break; fi
+        done
+        if [[ -z $server ]]; then note "$(date -u +%H:%M) UTC: still no free server."; fi
+      done
+    fi
     if [[ -z $server ]]; then
       die "Oracle has no free server available right now." \
         "This is common, and nothing is wrong with your account. Everything else is ready." \
-        "Run the script again in a few hours, as often as you like."
+        "Run the script again in a few hours, or let it keep trying: setup/oracle.sh --keep-trying"
     fi
     note "Created: $shape. Waiting for it to start..."
     # This one described the previous server.
@@ -781,7 +792,7 @@ main() {
   mode=${1-}
   page_unsure=""
   case $mode in
-    "" | --check | --new-password | --rebuild-server | --server-log | --delete-everything) ;;
+    "" | --check | --keep-trying | --new-password | --rebuild-server | --server-log | --delete-everything) ;;
     -h | --help)
       usage
       return
