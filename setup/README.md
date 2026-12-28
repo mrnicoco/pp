@@ -1,7 +1,8 @@
 # Setting up the podcast on Oracle Cloud
 
-One script does everything, using only what Oracle's Always Free account
-includes. You never need to copy or share a key.
+One script does everything. The podcast's files and server fit in what Oracle's
+Always Free account includes. When Oracle has no free server left, the server
+can be at Akamai Cloud instead, for $5 a month.
 
 ## Create the podcast
 
@@ -46,6 +47,36 @@ while Cloud Shell stays open:
 setup/oracle.sh --keep-trying
 ```
 
+Or use a server at Akamai Cloud, as described next.
+
+## With the server at Akamai Cloud
+
+Your files stay in Oracle's free storage. Only the server, which you need for
+publishing, is at Akamai. It costs $5 a month before tax. Akamai uses your
+credit first, then charges your payment method. The
+[billing page](https://cloud.linode.com/account/billing) shows your credit and
+when it ends.
+
+1. Create a token on [Akamai's token page](https://cloud.linode.com/profile/tokens)
+   with **Create a Personal Access Token**:
+   - Choose the shortest expiry.
+   - Choose **No Access** for everything, then **Read/Write** for **Linodes** and
+     **Firewalls**.
+2. In Oracle's Cloud Shell, run this in the project's folder:
+
+   ```
+   setup/oracle.sh --akamai
+   ```
+
+3. Paste the token when the script asks. Never paste it anywhere else. The
+   script doesn't save it, and you can delete it on the same page afterwards.
+
+The script remembers this choice, so everything below works in the same way. It
+asks for a new token only to rebuild or delete the server.
+
+The server signs in to Oracle as a user named `podcast-publisher`, which can
+only use the podcast's two storage buckets.
+
 ## Update
 
 Get the new code, then run the script again:
@@ -75,7 +106,7 @@ Your episodes and feed don't depend on the server: people can keep listening.
 You only need the server to publish.
 
 Oracle can take back free servers that are barely used, and this one often sits
-idle. If the upload page stops answering, run `setup/oracle.sh`. It starts the
+idle. Akamai doesn't do that, but stops servers that aren't paid for. If the upload page stops answering, run `setup/oracle.sh`. It starts the
 server again, or creates a new one.
 
 If that doesn't help, run this and paste the end of the result to Claude:
@@ -90,12 +121,12 @@ setup/oracle.sh --server-log
 setup/oracle.sh --rebuild-server
 ```
 
-This replaces the server and keeps your episodes and password. The address
-normally stays the same. If it changes, the script tells you, and you add the
-connector to Claude again.
+This installs the server again from nothing and keeps your episodes and
+password. The address normally stays the same. If it changes, the script tells
+you, and you add the connector to Claude again.
 
-Only do this when needed: if Oracle has no free server left at that moment, you
-can't publish until one is available.
+At Oracle, only do this when needed: if no free server is left at that moment,
+you can't publish until one is available.
 
 ## Use your own domain name
 
@@ -121,5 +152,5 @@ undone, and it asks you to confirm first.
 - **Storage:** 20 GB in total. The app stops at the limit in `show.json` (18 GB).
 - **Requests to the storage:** 50,000 a month. The server uses about 9,000 of
   them to look for updates.
-- **Servers:** the script only creates one, of a free type. If you create other
+- **Servers:** at Oracle, the script only creates one, of a free type. If you create other
   servers in the same account, they share the same free allowance.

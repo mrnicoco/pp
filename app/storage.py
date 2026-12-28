@@ -1,6 +1,7 @@
 """The few Oracle Object Storage operations this project needs."""
 
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
@@ -17,11 +18,14 @@ class AlreadyExists(Exception):
 
 
 def connect():
-    """Return a client that uses the server's own identity, so no key is stored on it."""
-    signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
-    return oci.object_storage.ObjectStorageClient(
-        {"region": signer.region}, signer=signer, retry_strategy=oci.retry.DEFAULT_RETRY_STRATEGY
-    )
+    """Return a client for the server's own identity: a key if it has one, or else that of an Oracle server."""
+    config, options = {"region": os.environ["REGION"]}, {}
+    if os.environ.get("ORACLE_USER"):
+        for name in ("tenancy", "user", "fingerprint", "key_file"):
+            config[name] = os.environ[f"ORACLE_{name.upper()}"]
+    else:
+        options["signer"] = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+    return oci.object_storage.ObjectStorageClient(config, retry_strategy=oci.retry.DEFAULT_RETRY_STRATEGY, **options)
 
 
 class Bucket:

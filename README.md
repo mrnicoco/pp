@@ -1,7 +1,7 @@
 # Nicoco Show publisher
 
-Publishes a podcast made with Claude to Apple Podcasts, using only what
-Oracle's Always Free account includes.
+Publishes a podcast made with Claude to Apple Podcasts. It fits in Oracle's
+Always Free account, and its server can also be at Akamai Cloud.
 
 - **Oracle Object Storage** serves the feed, audio and covers to listeners.
 - **A small server** receives new episodes, prepares the files and updates the

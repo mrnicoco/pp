@@ -1,9 +1,10 @@
 #cloud-config
 # Turns a fresh Ubuntu 24.04 server into the podcast server.
 #
-# oracle.sh replaces the @WORDS@ and passes this file to the new server. There
-# are no secrets here: the server fetches the app and its settings from the
-# private bucket, using its own identity.
+# oracle.sh replaces the @WORDS@ and passes this file to the new server, which
+# fetches the app and its settings from the private bucket. An Oracle server
+# does that with its own identity. A server elsewhere gets a key, which can only
+# be used for the podcast's two buckets.
 
 timezone: Europe/Paris
 ssh_pwauth: false
@@ -14,6 +15,16 @@ write_files:
       REGION=@REGION@
       NAMESPACE=@NAMESPACE@
       PRIVATE_BUCKET=@PRIVATE_BUCKET@
+      ORACLE_TENANCY=@TENANCY@
+      ORACLE_USER=@USER@
+      ORACLE_FINGERPRINT=@FINGERPRINT@
+      ORACLE_KEY_FILE=/etc/podcast/oracle.pem
+
+  # Empty on an Oracle server.
+  - path: /etc/podcast/oracle.pem
+    permissions: "0600"
+    encoding: b64
+    content: "@KEY@"
 
   # Installs everything once. Systemd tries again if something fails, for
   # example because a download was interrupted.
@@ -41,15 +52,17 @@ write_files:
         swapon -a
       fi
 
-      say "Opening the web ports..."
       # Oracle's Ubuntu images refuse everything except SSH by default.
-      for rule in "tcp 80" "tcp 443" "udp 443"; do
-        read -r protocol port <<<"$rule"
-        iptables -C INPUT -p "$protocol" --dport "$port" -j ACCEPT 2>/dev/null ||
-          iptables -I INPUT -p "$protocol" --dport "$port" -j ACCEPT
-      done
-      mkdir -p /etc/iptables
-      iptables-save >/etc/iptables/rules.v4
+      if command -v iptables >/dev/null; then
+        say "Opening the web ports..."
+        for rule in "tcp 80" "tcp 443" "udp 443"; do
+          read -r protocol port <<<"$rule"
+          iptables -C INPUT -p "$protocol" --dport "$port" -j ACCEPT 2>/dev/null ||
+            iptables -I INPUT -p "$protocol" --dport "$port" -j ACCEPT
+        done
+        mkdir -p /etc/iptables
+        iptables-save >/etc/iptables/rules.v4
+      fi
       sysctl -q --system
       # Nobody signs in to this server.
       systemctl disable --now ssh.socket ssh.service 2>/dev/null || true
@@ -69,6 +82,8 @@ write_files:
       say "Preparing the app..."
       id podcast &>/dev/null ||
         useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin podcast
+      chgrp podcast /etc/podcast/oracle.pem
+      chmod 640 /etc/podcast/oracle.pem
       mkdir -p /opt/podcast/releases /opt/podcast/venvs /opt/podcast/rejected
       python3 -m venv /opt/podcast/updater
       /opt/podcast/updater/bin/pip install -q --no-cache-dir --only-binary :all: oci==2.195.1
@@ -151,8 +166,13 @@ write_files:
           """The files that oracle.sh and this server exchange."""
 
           def __init__(self):
-              signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
-              self.client = oci.object_storage.ObjectStorageClient({"region": os.environ["REGION"]}, signer=signer)
+              config, options = {"region": os.environ["REGION"]}, {}
+              if os.environ["ORACLE_USER"]:
+                  for name in ("tenancy", "user", "fingerprint", "key_file"):
+                      config[name] = os.environ[f"ORACLE_{name.upper()}"]
+              else:
+                  options["signer"] = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+              self.client = oci.object_storage.ObjectStorageClient(config, **options)
               self.where = (os.environ["NAMESPACE"], os.environ["PRIVATE_BUCKET"])
 
           def checksums(self):
@@ -338,6 +358,7 @@ write_files:
       [Service]
       User=podcast
       WorkingDirectory=/opt/podcast/current
+      EnvironmentFile=/etc/podcast/bucket.env
       EnvironmentFile=/opt/podcast/current/settings.env
       Environment=PYTHONUNBUFFERED=1
       ExecStart=/opt/podcast/current/venv/bin/python -m app.server

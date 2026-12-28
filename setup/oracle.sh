@@ -1,5 +1,6 @@
 #!/bin/bash
-# Creates or updates the podcast on an Always Free Oracle Cloud account.
+# Creates or updates the podcast. Its files are on an Always Free Oracle Cloud
+# account, and its server is there too, or at Akamai Cloud (see akamai.sh).
 # Run it in Oracle's Cloud Shell. See setup/README.md.
 
 set -euo pipefail
@@ -11,9 +12,12 @@ Usage: setup/oracle.sh [option]
 
   (no option)          Create the podcast, or update it to the current code
   --check              Only create the two storage buckets and test them
-  --keep-trying        Same, but if no free server is available, try every 5 minutes
+  --akamai             Same as no option, but with the server at Akamai Cloud ($5 a
+                       month). Only needed the first time
+  --keep-trying        Same as no option, but if Oracle has no free server available,
+                       try every 5 minutes
   --new-password       Also choose a new password, and sign everyone out
-  --rebuild-server     Replace the server with a new one. Episodes are kept
+  --rebuild-server     Install the server again from nothing. Episodes are kept
   --server-log         Show the server's startup messages, to find a problem
   --delete-everything  Delete the podcast, its episodes and its server
 
@@ -31,6 +35,8 @@ export OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING=True
 umask 077
 work=$(mktemp -d)
 test_link="" test_objects=() resumable=""
+# shellcheck source=setup/akamai.sh
+source "$here/setup/akamai.sh"
 
 # ---------------------------------------------------------------- messages
 
@@ -90,7 +96,7 @@ first_id() { jq -r '[.data[]? | select((."lifecycle-state" // "") | test("TERMIN
 
 connect() {
   local tool
-  for tool in oci jq curl python3; do
+  for tool in oci jq curl openssl python3; do
     command -v "$tool" >/dev/null || die "The '$tool' command is missing. Run this script in Oracle's Cloud Shell."
   done
   python3 -c 'import hashlib; hashlib.scrypt' 2>/dev/null ||
@@ -281,19 +287,25 @@ check_streaming() {
 
 make_permissions() {
   step "Permissions (the server can only use these two buckets)"
-  local rule group statements policy current
-  rule="instance.compartment.id = '$compartment'"
-  group=$(cloud iam dynamic-group list --compartment-id "$tenancy" --name "$name-server" --all)
-  if [[ -z $(first_id <<<"$group") ]]; then
-    cloud iam dynamic-group create --compartment-id "$tenancy" --name "$name-server" \
-      --description "The podcast server" --matching-rule "$rule" >/dev/null
-  elif [[ $(jq -r '.data[0]."matching-rule"' <<<"$group") != "$rule" ]]; then
-    cloud iam dynamic-group update --dynamic-group-id "$(first_id <<<"$group")" --matching-rule "$rule" --force >/dev/null
+  local rule group who statements policy current
+  if [[ $host == akamai ]]; then
+    make_oracle_user
+    who="group $oracle_user"
+  else
+    who="dynamic-group $name-server"
+    rule="instance.compartment.id = '$compartment'"
+    group=$(cloud iam dynamic-group list --compartment-id "$tenancy" --name "$name-server" --all)
+    if [[ -z $(first_id <<<"$group") ]]; then
+      cloud iam dynamic-group create --compartment-id "$tenancy" --name "$name-server" \
+        --description "The podcast server" --matching-rule "$rule" >/dev/null
+    elif [[ $(jq -r '.data[0]."matching-rule"' <<<"$group") != "$rule" ]]; then
+      cloud iam dynamic-group update --dynamic-group-id "$(first_id <<<"$group")" --matching-rule "$rule" --force >/dev/null
+    fi
   fi
 
   # In order: read the buckets' details, manage their files, create temporary
   # links (private bucket only), and let Oracle delete old files by itself.
-  statements=$(jq -n --arg who "Allow dynamic-group $name-server to manage" --arg where "in compartment id $compartment" \
+  statements=$(jq -n --arg who "Allow $who to manage" --arg where "in compartment id $compartment" \
     --arg public "$public_bucket" --arg private "$private_bucket" --arg region "$region" '
     def can(p): "any {" + (p | map("request.permission = \u0027\(.)\u0027") | join(", ")) + "}";
     "any {target.bucket.name = \u0027\($public)\u0027, target.bucket.name = \u0027\($private)\u0027}" as $both |
@@ -351,6 +363,7 @@ read_settings() {
     cloud os object get -ns "$namespace" -bn "$private_bucket" --name server/settings.env --file "$work/old.env" >/dev/null
     old_address=$(sed -n 's/^ADDRESS=//p' "$work/old.env")
   fi
+  read_host "$found"
   if [[ ! -e $work/old.env || $mode == --new-password ]]; then ask_password; fi
 }
 
@@ -523,19 +536,38 @@ launch() { # shape: tries each availability domain
   return 1
 }
 
+# Writes the new server's setup file. An Oracle server needs no key.
+write_server_setup() { # user, fingerprint, key file
+  local key=""
+  if [[ -n ${3-} ]]; then key=$(base64 -w0 "$3"); fi
+  sed -e "s|@REGION@|$region|g" -e "s|@NAMESPACE@|$namespace|g" -e "s|@PRIVATE_BUCKET@|$private_bucket|g" \
+    -e "s|@TENANCY@|$tenancy|g" -e "s|@USER@|${1-}|g" -e "s|@FINGERPRINT@|${2-}|g" \
+    -e "s|@KEY@|$key|g" "$here/setup/server.yaml" >"$work/server.yaml"
+}
+
+template_version() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "$here/setup/server.yaml"; }
+
+note_old_setup() {
+  note "Its base setup (setup/server.yaml) has changed since it was created."
+  note "To apply that too, run: setup/oracle.sh --rebuild-server"
+}
+
+forget_status() {
+  # The report in the bucket describes the previous server.
+  try_cloud os object delete -ns "$namespace" -bn "$private_bucket" --object-name server/status.json --force >/dev/null || true
+}
+
 make_server() {
   step "Server"
   local shape list found
-  sed -e "s|@REGION@|$region|g" -e "s|@NAMESPACE@|$namespace|g" -e "s|@PRIVATE_BUCKET@|$private_bucket|g" \
-    "$here/setup/server.yaml" >"$work/server.yaml"
-  setup_version=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "$work/server.yaml")
+  write_server_setup
   find_server
+  setup_version=$(template_version)
   new_server=""
   if [[ -n $server ]]; then
     note "Already there."
     if [[ $(jq -r --arg id "$server" '.data[] | select(.id == $id) | ."freeform-tags".setup // ""' "$work/server.json") != "$setup_version" ]]; then
-      note "Its base setup (setup/server.yaml) has changed since it was created."
-      note "To apply that too, run: setup/oracle.sh --rebuild-server"
+      note_old_setup
     fi
   else
     list=$(cloud iam availability-domain list --compartment-id "$tenancy" | jq -r '.data[].name')
@@ -556,11 +588,11 @@ make_server() {
     if [[ -z $server ]]; then
       die "Oracle has no free server available right now." \
         "This is common, and nothing is wrong with your account. Everything else is ready." \
-        "Run the script again in a few hours, or let it keep trying: setup/oracle.sh --keep-trying"
+        "Run the script again in a few hours, or let it keep trying: setup/oracle.sh --keep-trying" \
+        "Or use a small server at Akamai Cloud, for \$5 a month: setup/oracle.sh --akamai"
     fi
     note "Created: $shape. Waiting for it to start..."
-    # This one described the previous server.
-    try_cloud os object delete -ns "$namespace" -bn "$private_bucket" --object-name server/status.json --force >/dev/null || true
+    forget_status
   fi
   found=$(server_files)
   if [[ $(jq 'has("server/status.json")' <<<"$found") == false ]]; then new_server=yes; fi
@@ -574,7 +606,7 @@ vnic_field() {
 
 make_address() {
   step "Internet address"
-  local ip vnic private reserved domain host
+  local vnic private reserved
   ip=$(vnic_field public-ip)
   if [[ -z $ip ]]; then
     vnic=$(vnic_field id)
@@ -600,13 +632,18 @@ make_address() {
     [[ -n $ip ]] || die "The internet address isn't connected to the server yet." "Run the script again in a minute."
   fi
 
+  choose_address
+}
+
+choose_address() {
+  local domain site
   # An own domain is remembered. PODCAST_DOMAIN= (empty) goes back to the free name.
   domain=${PODCAST_DOMAIN-}
   if [[ -z ${PODCAST_DOMAIN+set} && -n $old_address && $old_address != *.sslip.io ]]; then
     domain=${old_address#https://}
   fi
-  host=${domain:-${ip//./-}.sslip.io}
-  address=https://$host
+  site=${domain:-${ip//./-}.sslip.io}
+  address=https://$site
   note "$address (server $ip)"
   if [[ -n $domain ]]; then
     note "At your domain's provider, $domain needs an 'A' record with the value $ip."
@@ -733,6 +770,11 @@ replace_server() {
 
 show_server_log() {
   need_compartment
+  read_host "$(server_files)"
+  if [[ $host == akamai ]]; then
+    show_akamai_log
+    return
+  fi
   find_server
   [[ -n $server ]] || die "There is no server."
   step "Server messages"
@@ -748,6 +790,13 @@ delete_everything() {
   local answer kind id option bucket
   read -rp 'To continue, type: delete everything > ' answer || true
   [[ $answer == "delete everything" ]] || die "Nothing was deleted."
+
+  try_cloud os bucket get -ns "$namespace" -bn "$private_bucket" >/dev/null && read_host "$(server_files)"
+  if [[ ${host-} == akamai ]]; then
+    ask_token
+    step "Server at Akamai"
+    delete_akamai_server
+  fi
 
   step "Server and network"
   remove_server
@@ -781,6 +830,7 @@ delete_everything() {
   if [[ -n $id ]]; then cloud iam policy delete --policy-id "$id" --force; fi
   id=$(cloud iam dynamic-group list --compartment-id "$tenancy" --name "$name-server" --all | first_id)
   if [[ -n $id ]]; then cloud iam dynamic-group delete --dynamic-group-id "$id" --force; fi
+  delete_oracle_user
   cloud iam compartment delete --compartment-id "$compartment" --force >/dev/null
   note "Everything is deleted. Oracle removes the empty '$name' compartment within a few hours."
 }
@@ -792,7 +842,7 @@ main() {
   mode=${1-}
   page_unsure=""
   case $mode in
-    "" | --check | --keep-trying | --new-password | --rebuild-server | --server-log | --delete-everything) ;;
+    "" | --check | --akamai | --keep-trying | --new-password | --rebuild-server | --server-log | --delete-everything) ;;
     -h | --help)
       usage
       return
@@ -825,12 +875,18 @@ main() {
   check_streaming
   if [[ $mode == --check ]]; then return; fi
   read_settings
+  if [[ $host == akamai ]]; then prepare_akamai; fi
   make_permissions
   upload_show
-  make_network
-  if [[ $mode == --rebuild-server ]]; then replace_server; fi
-  make_server
-  make_address
+  if [[ $host == akamai ]]; then
+    make_akamai_server
+    choose_address
+  else
+    make_network
+    if [[ $mode == --rebuild-server ]]; then replace_server; fi
+    make_server
+    make_address
+  fi
   upload_app
   wait_for_app
   wait_for_page
