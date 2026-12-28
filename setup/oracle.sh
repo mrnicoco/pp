@@ -124,22 +124,32 @@ make_compartment() {
 # ---------------------------------------------------------------- storage
 
 make_bucket() {
-  local bucket=$1 access=$2 found owner current
-  if found=$(try_cloud os bucket get -ns "$namespace" -bn "$bucket"); then
-    owner=$(jq -r '.data."compartment-id"' <<<"$found")
-    [[ $owner == "$compartment" ]] ||
-      die "A bucket named '$bucket' already exists elsewhere in your account." "Rename or delete it, then run this again."
-    current=$(jq -r '.data."public-access-type"' <<<"$found")
-    if [[ $current != "$access" ]]; then
-      cloud os bucket update -ns "$namespace" -bn "$bucket" --public-access-type "$access" >/dev/null
+  local bucket=$1 access=$2 found owner current attempt created=""
+  # Oracle can create a bucket, yet answer "not found" or "already exists" for
+  # a moment, above all in a new compartment. So look again after each answer.
+  for attempt in {1..30}; do
+    if found=$(try_cloud os bucket get -ns "$namespace" -bn "$bucket"); then
+      owner=$(jq -r '.data."compartment-id"' <<<"$found")
+      [[ $owner == "$compartment" ]] ||
+        die "A bucket named '$bucket' already exists elsewhere in your account." "Rename or delete it, then run this again."
+      current=$(jq -r '.data."public-access-type"' <<<"$found")
+      if [[ $current != "$access" ]]; then
+        cloud os bucket update -ns "$namespace" -bn "$bucket" --public-access-type "$access" >/dev/null
+      fi
+      note "$bucket: ${created:-already there}."
+      return
     fi
-    note "$bucket: already there."
-    return
-  fi
-  said 'BucketNotFound|NotAuthorizedOrNotFound|"status": 404' || die "The storage couldn't be read." "$(oracle_error)"
-  patiently os bucket create -ns "$namespace" --name "$bucket" --compartment-id "$compartment" \
-    --public-access-type "$access" --storage-tier Standard >/dev/null
-  note "$bucket: created."
+    said 'BucketNotFound|NotAuthorizedOrNotFound|"status": 404' || die "The storage couldn't be read." "$(oracle_error)"
+    if try_cloud os bucket create -ns "$namespace" --name "$bucket" --compartment-id "$compartment" \
+      --public-access-type "$access" --storage-tier Standard >/dev/null; then
+      created=created
+      continue
+    fi
+    said 'BucketAlreadyExists|NotAuthorizedOrNotFound|InsufficientServicePermissions|"status": 404' || break
+    if ((attempt == 1)); then note "Waiting for Oracle to finish the previous step..."; fi
+    sleep 10
+  done
+  die "Oracle refused to create the bucket '$bucket'." "$(oracle_error)"
 }
 
 make_buckets() {
