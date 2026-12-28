@@ -1,0 +1,447 @@
+#cloud-config
+# Turns a fresh Ubuntu 24.04 server into the podcast server.
+#
+# oracle.sh replaces the @WORDS@ and passes this file to the new server. There
+# are no secrets here: the server fetches the app and its settings from the
+# private bucket, using its own identity.
+
+timezone: Europe/Paris
+ssh_pwauth: false
+
+write_files:
+  - path: /etc/podcast/bucket.env
+    content: |
+      REGION=@REGION@
+      NAMESPACE=@NAMESPACE@
+      PRIVATE_BUCKET=@PRIVATE_BUCKET@
+
+  # Installs everything once. Systemd tries again if something fails, for
+  # example because a download was interrupted.
+  - path: /opt/podcast/install.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      say() { echo "podcast-install: $*"; }
+
+      say "Waiting for the public address..."
+      until curl -sS -m 10 -o /dev/null "https://objectstorage.@REGION@.oraclecloud.com/" 2>/dev/null; do sleep 5; done
+
+      # Installing needs more than the 1 GB of the smallest server.
+      if (($(awk '/MemTotal/ {print $2}' /proc/meminfo) < 2000000)) && [[ ! -e /swapfile ]]; then
+        say "Adding swap..."
+        fallocate -l 2G /swapfile.new
+        chmod 600 /swapfile.new
+        mkswap -q /swapfile.new
+        mv /swapfile.new /swapfile
+      fi
+      if [[ -e /swapfile ]]; then
+        grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
+        swapon -a
+      fi
+
+      say "Opening the web ports..."
+      # Oracle's Ubuntu images refuse everything except SSH by default.
+      for rule in "tcp 80" "tcp 443" "udp 443"; do
+        read -r protocol port <<<"$rule"
+        iptables -C INPUT -p "$protocol" --dport "$port" -j ACCEPT 2>/dev/null ||
+          iptables -I INPUT -p "$protocol" --dport "$port" -j ACCEPT
+      done
+      mkdir -p /etc/iptables
+      iptables-save >/etc/iptables/rules.v4
+      sysctl -q --system
+      # Nobody signs in to this server.
+      systemctl disable --now ssh.socket ssh.service 2>/dev/null || true
+
+      say "Installing packages..."
+      apt() { apt-get -q -o DPkg::Lock::Timeout=600 "$@"; }
+      apt update
+      apt install -y ca-certificates curl debian-archive-keyring debian-keyring ffmpeg gnupg python3-venv \
+        unattended-upgrades
+      curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key |
+        gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+      curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt >/etc/apt/sources.list.d/caddy-stable.list
+      chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
+      apt update
+      apt install -y caddy
+
+      say "Preparing the app..."
+      id podcast &>/dev/null ||
+        useradd --system --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin podcast
+      mkdir -p /opt/podcast/releases /opt/podcast/venvs /opt/podcast/rejected
+      python3 -m venv /opt/podcast/updater
+      /opt/podcast/updater/bin/pip install -q --no-cache-dir --only-binary :all: oci==2.195.1
+
+      systemctl daemon-reload
+      systemctl stop caddy
+      systemctl enable caddy podcast podcast-update.timer
+      touch /opt/podcast/installed
+
+      # Oracle can take up to an hour to let a new server read the bucket.
+      say "Fetching the app..."
+      for _ in {1..180}; do
+        systemctl start podcast-update.service && break
+        sleep 30
+      done
+      systemctl start podcast-update.timer
+      say "Finished."
+
+  - path: /etc/systemd/system/podcast-install.service
+    content: |
+      [Unit]
+      Description=Install the podcast server
+      Wants=network-online.target
+      After=network-online.target
+      ConditionPathExists=!/opt/podcast/installed
+
+      [Service]
+      Type=oneshot
+      ExecStart=/opt/podcast/install.sh
+      Restart=on-failure
+      RestartSec=60
+      StandardOutput=journal+console
+      StandardError=journal+console
+
+      [Install]
+      WantedBy=multi-user.target
+
+  # Fetches the app and its settings when they change in the private bucket.
+  # It never runs the app's code as root: that code only runs as "podcast".
+  - path: /opt/podcast/update.py
+    permissions: "0755"
+    content: |
+      #!/opt/podcast/updater/bin/python
+      """Install a new version of the app, and go back to the old one if it doesn't start."""
+
+      import base64
+      import hashlib
+      import io
+      import json
+      import os
+      import re
+      import shutil
+      import subprocess
+      import sys
+      import tarfile
+      import tempfile
+      import time
+      import urllib.error
+      import urllib.request
+      from pathlib import Path
+
+      import oci
+
+      ROOT = Path("/opt/podcast")
+      CURRENT = ROOT / "current"
+      REPORTED = ROOT / "reported"
+      APP, SETTINGS, STATUS = "server/app.tar.gz", "server/settings.env", "server/status.json"
+      NAMES = {
+          "NAMESPACE", "REGION", "PUBLIC_BUCKET", "PRIVATE_BUCKET", "ADDRESS", "SIGNING_KEY", "PASSWORD_HASH",
+      }
+      START_SECONDS = 180
+      RETRY_REJECTED = 3600
+
+
+      def run(*command):
+          subprocess.run(command, check=True)
+
+
+      class Files:
+          """The files that oracle.sh and this server exchange."""
+
+          def __init__(self):
+              signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+              self.client = oci.object_storage.ObjectStorageClient({"region": os.environ["REGION"]}, signer=signer)
+              self.where = (os.environ["NAMESPACE"], os.environ["PRIVATE_BUCKET"])
+
+          def checksums(self):
+              # One request, because free accounts have a monthly limit.
+              found = self.client.list_objects(*self.where, prefix="server/", fields="name,md5").data.objects
+              return {item.name: item.md5 for item in found}
+
+          def fetch(self, name, checksum):
+              data = self.client.get_object(*self.where, name).data.content
+              if base64.b64encode(hashlib.md5(data).digest()).decode() != checksum:
+                  raise RuntimeError(f"{name} changed while it was being fetched")
+              return data
+
+          def report(self, version, found, state, detail=""):
+              status = {"state": state, "app": found[APP], "settings": found[SETTINGS], "detail": detail}
+              self.client.put_object(*self.where, STATUS, json.dumps(status).encode(), content_type="application/json")
+              REPORTED.write_text(version)
+
+
+      def read_settings(data):
+          settings = dict(line.split("=", 1) for line in data.decode().splitlines() if line)
+          if set(settings) != NAMES or not all(re.fullmatch(r"[\w.:/-]+", v, re.A) for v in settings.values()):
+              raise ValueError("The settings file isn't valid.")
+          if not re.fullmatch(r"https://[a-z0-9.-]+", settings["ADDRESS"]):
+              raise ValueError("The address in the settings isn't valid.")
+          return settings
+
+
+      def environment(requirements):
+          """Return a Python environment with these packages, shared by versions that need the same ones."""
+          folder = ROOT / "venvs" / hashlib.sha256(requirements.read_bytes()).hexdigest()[:16]
+          if not (folder / "ready").exists():
+              shutil.rmtree(folder, ignore_errors=True)
+              run("python3", "-m", "venv", str(folder))
+              # Ready-made packages only, so that installing them runs none of their code.
+              pip = (str(folder / "bin/pip"), "install", "-q", "--no-cache-dir", "--only-binary", ":all:")
+              run(*pip, "-r", str(requirements))
+              (folder / "ready").touch()
+          return folder
+
+
+      def prepare(version, app, settings):
+          release = ROOT / "releases" / version
+          if release.exists():
+              return
+          folder = Path(tempfile.mkdtemp(dir=ROOT / "releases", prefix="new-"))
+          try:
+              with tarfile.open(fileobj=io.BytesIO(app)) as archive:
+                  archive.extractall(folder, filter="data")
+              for name, keep in (("settings.env", settings), ("site.env", {"ADDRESS": settings["ADDRESS"]})):
+                  path = folder / name
+                  path.touch(mode=0o600)
+                  path.write_text("".join(f"{k}={v}\n" for k, v in keep.items()))
+              (folder / "venv").symlink_to(environment(folder / "requirements.txt"))
+              folder.chmod(0o755)
+              folder.rename(release)
+          finally:
+              shutil.rmtree(folder, ignore_errors=True)
+
+
+      def answers():
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:8080/studio", timeout=5) as response:
+                  return response.status == 200
+          except (OSError, urllib.error.URLError):
+              return False
+
+
+      def activate(version):
+          """Switch to a version and return whether it starts."""
+          site = CURRENT / "site.env"
+          old_site = site.read_text() if site.exists() else None
+          link = ROOT / "next"
+          link.unlink(missing_ok=True)
+          link.symlink_to(ROOT / "releases" / version)
+          link.replace(CURRENT)
+          run("systemctl", "restart", "podcast")
+          caddy_runs = subprocess.run(("systemctl", "is-active", "-q", "caddy")).returncode == 0
+          if site.read_text() != old_site or not caddy_runs:
+              run("systemctl", "restart", "caddy")
+          deadline = time.monotonic() + START_SECONDS
+          while time.monotonic() < deadline:
+              if answers():
+                  return True
+              time.sleep(2)
+          return False
+
+
+      def app_log(since):
+          command = ("journalctl", "-u", "podcast", "-o", "cat", "-n", "25", "--since", f"@{int(since)}")
+          return subprocess.run(command, capture_output=True, text=True).stdout
+
+
+      def clean_up(*keep):
+          for release in (ROOT / "releases").iterdir():
+              if release.name not in keep:
+                  shutil.rmtree(release, ignore_errors=True)
+          used = {(release / "venv").resolve() for release in (ROOT / "releases").iterdir()}
+          for folder in (ROOT / "venvs").iterdir():
+              if folder not in used:
+                  shutil.rmtree(folder, ignore_errors=True)
+
+
+      def main():
+          files = Files()
+          found = files.checksums()
+          if APP not in found or SETTINGS not in found:
+              sys.exit("The app isn't in the bucket yet.")
+          version = hashlib.sha256(f"{found[APP]} {found[SETTINGS]}".encode()).hexdigest()[:16]
+          working = CURRENT.resolve().name if (CURRENT / "works").exists() else None
+          if version == working:
+              if not REPORTED.exists() or REPORTED.read_text() != version:
+                  files.report(version, found, "running")
+              return
+          rejected = ROOT / "rejected" / version
+          if working and rejected.exists() and time.time() - rejected.stat().st_mtime < RETRY_REJECTED:
+              return
+
+          print(f"Installing version {version}")
+          started = time.time()
+          try:
+              settings = read_settings(files.fetch(SETTINGS, found[SETTINGS]))
+              prepare(version, files.fetch(APP, found[APP]), settings)
+              problem = None if activate(version) else "The app didn't start.\n" + app_log(started)
+          except Exception as error:
+              problem = f"The new version couldn't be installed: {error}"
+          if problem is None:
+              (ROOT / "releases" / version / "works").touch()
+              rejected.unlink(missing_ok=True)
+              clean_up(version, working)
+              files.report(version, found, "running")
+              print(f"Version {version} is running")
+              return
+
+          if working:
+              rejected.touch()
+              if CURRENT.resolve().name != working:
+                  activate(working)
+              clean_up(working)
+          files.report(version, found, "failed", problem)
+          sys.exit(problem)
+
+
+      if __name__ == "__main__":
+          main()
+
+  - path: /etc/systemd/system/podcast-update.service
+    content: |
+      [Unit]
+      Description=Fetch a new version of the podcast app
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      EnvironmentFile=/etc/podcast/bucket.env
+      ExecStart=/opt/podcast/update.py
+      TimeoutStartSec=30min
+      StandardOutput=journal+console
+      StandardError=journal+console
+
+  - path: /etc/systemd/system/podcast-update.timer
+    content: |
+      [Unit]
+      Description=Look for a new version of the podcast app every 5 minutes
+
+      [Timer]
+      OnBootSec=1min
+      OnUnitInactiveSec=5min
+
+      [Install]
+      WantedBy=timers.target
+
+  - path: /etc/systemd/system/podcast.service
+    content: |
+      [Unit]
+      Description=Podcast app
+      Wants=network-online.target
+      After=network-online.target
+      ConditionPathExists=/opt/podcast/current/settings.env
+      StartLimitIntervalSec=0
+
+      [Service]
+      User=podcast
+      WorkingDirectory=/opt/podcast/current
+      EnvironmentFile=/opt/podcast/current/settings.env
+      Environment=PYTHONUNBUFFERED=1
+      ExecStart=/opt/podcast/current/venv/bin/python -m app.server
+      Restart=always
+      RestartSec=5
+      Nice=5
+
+      # Sized for a server with 1 GB of memory. If ffmpeg needs too much, only
+      # that episode fails.
+      MemoryHigh=600M
+      MemoryMax=700M
+      MemorySwapMax=1G
+      OOMPolicy=continue
+      TasksMax=200
+
+      NoNewPrivileges=yes
+      CapabilityBoundingSet=
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      PrivateDevices=yes
+      ProtectClock=yes
+      ProtectControlGroups=yes
+      ProtectHostname=yes
+      ProtectKernelLogs=yes
+      ProtectKernelModules=yes
+      ProtectKernelTunables=yes
+      ProtectProc=invisible
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+      RestrictNamespaces=yes
+      RestrictRealtime=yes
+      RestrictSUIDSGID=yes
+      LockPersonality=yes
+      SystemCallArchitectures=native
+      SystemCallFilter=@system-service
+      SystemCallErrorNumber=EPERM
+      UMask=0077
+
+      [Install]
+      WantedBy=multi-user.target
+
+  # Our own Caddyfile, so that upgrades of Caddy never ask which one to keep.
+  - path: /etc/systemd/system/caddy.service.d/podcast.conf
+    content: |
+      [Unit]
+      ConditionPathExists=/opt/podcast/current/site.env
+
+      [Service]
+      EnvironmentFile=/opt/podcast/current/site.env
+      ExecStart=
+      ExecStart=/usr/bin/caddy run --config /etc/podcast/Caddyfile
+      ExecReload=
+      ExecReload=/usr/bin/caddy reload --config /etc/podcast/Caddyfile --force
+      Restart=always
+      RestartSec=5
+
+  # Sign-in codes can appear after "?" in an address and in the answer's
+  # headers, so neither is ever written to the logs.
+  - path: /etc/podcast/Caddyfile
+    content: |
+      (no_secrets) {
+        format filter {
+          wrap json
+          fields {
+            request>uri regexp "\?.*" ""
+            request>headers delete
+            resp_headers delete
+          }
+        }
+      }
+
+      {
+        log {
+          import no_secrets
+        }
+      }
+
+      {$ADDRESS} {
+        log {
+          import no_secrets
+        }
+        reverse_proxy 127.0.0.1:8080
+      }
+
+  - path: /etc/apt/apt.conf.d/52podcast
+    content: |
+      // Install security updates and new versions of Caddy, and restart at night when needed.
+      Unattended-Upgrade::Origins-Pattern { "site=dl.cloudsmith.io"; };
+      Unattended-Upgrade::Automatic-Reboot "true";
+      Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+
+  - path: /etc/systemd/journald.conf.d/podcast.conf
+    content: |
+      [Journal]
+      SystemMaxUse=300M
+
+  # Lets connections work on networks with small packets (some VPNs and ADSL
+  # lines) although the firewall only lets web traffic in.
+  - path: /etc/sysctl.d/90-podcast.conf
+    content: |
+      net.ipv4.tcp_mtu_probing=1
+
+runcmd:
+  - systemctl daemon-reload
+  - systemctl restart systemd-journald
+  - systemctl enable podcast-install.service
+  - systemctl start --no-block podcast-install.service

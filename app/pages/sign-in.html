@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in to your podcast</title>
+<style>{{style}}</style>
+<h1>Sign in to your podcast</h1>
+<p>{{reason}}</p>
+<form method="post" action="{{action}}">
+  <input type="hidden" name="client_id" value="{{client_id}}">
+  <input type="hidden" name="redirect_uri" value="{{redirect_uri}}">
+  <input type="hidden" name="response_type" value="{{response_type}}">
+  <input type="hidden" name="code_challenge" value="{{code_challenge}}">
+  <input type="hidden" name="code_challenge_method" value="{{code_challenge_method}}">
+  <input type="hidden" name="state" value="{{state}}">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+  <p class="problem" role="alert">{{problem}}</p>
+  <button>Sign in</button>
+</form>
+</html>
