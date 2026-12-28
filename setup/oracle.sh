@@ -66,20 +66,21 @@ oracle_error() {
 try_cloud() { oci "$@" 2>"$work/error"; }
 said() { grep -Eiq "$1" "$work/error"; }
 
-cloud() {
-  try_cloud "$@" || die "Oracle refused a request (oci $1 $2 ${3:-})." "$(oracle_error)"
-}
-
-# New compartments, groups and rules take a while to be known everywhere.
-patiently() {
+# Oracle takes a while to know new things everywhere, and until then can answer
+# "not found" at any moment, even just after it answered normally.
+settled() {
   local attempt
   for attempt in {1..30}; do
     if try_cloud "$@"; then return; fi
-    said 'NotAuthorizedOrNotFound|InsufficientServicePermissions|does not exist|not found' || break
-    if ((attempt == 1)); then note "Waiting for Oracle to finish the previous step..." >&2; fi
+    said 'NotAuthorizedOrNotFound|BucketNotFound|InsufficientServicePermissions|does not exist|not found' || return 1
+    if ((attempt == 1)); then note "Waiting for Oracle to finish a previous step..." >&2; fi
     sleep 10
   done
-  die "Oracle refused a request (oci $1 $2 ${3:-})." "$(oracle_error)"
+  return 1
+}
+
+cloud() {
+  settled "$@" || die "Oracle refused a request (oci $1 $2 ${3:-})." "$(oracle_error)"
 }
 
 first_id() { jq -r '[.data[]? | select((."lifecycle-state" // "") | test("TERMINAT|DELET") | not)][0].id // empty'; }
@@ -283,7 +284,7 @@ make_permissions() {
   rule="instance.compartment.id = '$compartment'"
   group=$(cloud iam dynamic-group list --compartment-id "$tenancy" --name "$name-server" --all)
   if [[ -z $(first_id <<<"$group") ]]; then
-    patiently iam dynamic-group create --compartment-id "$tenancy" --name "$name-server" \
+    cloud iam dynamic-group create --compartment-id "$tenancy" --name "$name-server" \
       --description "The podcast server" --matching-rule "$rule" >/dev/null
   elif [[ $(jq -r '.data[0]."matching-rule"' <<<"$group") != "$rule" ]]; then
     cloud iam dynamic-group update --dynamic-group-id "$(first_id <<<"$group")" --matching-rule "$rule" --force >/dev/null
@@ -303,16 +304,16 @@ make_permissions() {
     ]')
   policy=$(cloud iam policy list --compartment-id "$tenancy" --name "$name" --all)
   if [[ -z $(first_id <<<"$policy") ]]; then
-    patiently iam policy create --compartment-id "$tenancy" --name "$name" \
+    cloud iam policy create --compartment-id "$tenancy" --name "$name" \
       --description "What the podcast server may do" --statements "$statements" >/dev/null
   else
     current=$(jq -c '.data[0].statements' <<<"$policy")
     if [[ $current != "$(jq -c . <<<"$statements")" ]]; then
-      patiently iam policy update --policy-id "$(first_id <<<"$policy")" --statements "$statements" --force >/dev/null
+      cloud iam policy update --policy-id "$(first_id <<<"$policy")" --statements "$statements" --force >/dev/null
     fi
   fi
 
-  patiently os object-lifecycle-policy put -ns "$namespace" -bn "$private_bucket" --force --items '[
+  cloud os object-lifecycle-policy put -ns "$namespace" -bn "$private_bucket" --force --items '[
     {"name": "delete-old-uploads", "action": "DELETE", "isEnabled": true, "target": "objects",
      "timeAmount": 7, "timeUnit": "DAYS", "objectNameFilter": {"inclusionPrefixes": ["uploads/"]}},
     {"name": "delete-used-codes", "action": "DELETE", "isEnabled": true, "target": "objects",
@@ -429,7 +430,7 @@ upload_app() {
 find_network() { # kind
   local in_vcn=()
   if [[ $1 != vcn ]]; then in_vcn=(--vcn-id "$vcn"); fi
-  patiently network "$1" list --compartment-id "$compartment" --display-name "$name" ${in_vcn[@]+"${in_vcn[@]}"} --all | first_id
+  cloud network "$1" list --compartment-id "$compartment" --display-name "$name" ${in_vcn[@]+"${in_vcn[@]}"} --all | first_id
 }
 
 make_network_part() { # kind, options to create it
@@ -437,7 +438,7 @@ make_network_part() { # kind, options to create it
   shift
   id=$(find_network "$kind")
   if [[ -z $id ]]; then
-    id=$(patiently network "$kind" create --compartment-id "$compartment" --display-name "$name" "$@" \
+    id=$(cloud network "$kind" create --compartment-id "$compartment" --display-name "$name" "$@" \
       --wait-for-state AVAILABLE | jq -r .data.id)
   fi
   printf '%s' "$id"
@@ -466,7 +467,7 @@ make_network() {
 # ---------------------------------------------------------------- server
 
 find_server() {
-  patiently compute instance list --compartment-id "$compartment" --display-name "$name" --all >"$work/server.json"
+  cloud compute instance list --compartment-id "$compartment" --display-name "$name" --all >"$work/server.json"
   server=$(first_id <"$work/server.json")
 }
 
@@ -506,7 +507,7 @@ launch() { # shape: tries each availability domain
   fi
   for zone in "${zones[@]}"; do
     note "Trying $shape in $zone..."
-    if try_cloud --no-retry compute instance launch --compartment-id "$compartment" --availability-domain "$zone" \
+    if settled --no-retry compute instance launch --compartment-id "$compartment" --availability-domain "$zone" \
       --display-name "$name" --shape "$shape" ${size[@]+"${size[@]}"} --image-id "$image" --subnet-id "$subnet" \
       --assign-public-ip false --user-data-file "$work/server.yaml" \
       --instance-options '{"areLegacyImdsEndpointsDisabled": true}' \
@@ -573,7 +574,7 @@ make_address() {
       jq -r --arg n "$name" '[.data[]? | select(."display-name" == $n)][0].id // empty')
     if [[ -n $reserved ]]; then
       cloud network public-ip update --public-ip-id "$reserved" --private-ip-id "$private" --force >/dev/null
-    elif ! try_cloud network public-ip create --compartment-id "$compartment" --lifetime RESERVED \
+    elif ! settled network public-ip create --compartment-id "$compartment" --lifetime RESERVED \
       --display-name "$name" --private-ip-id "$private" >/dev/null; then
       said 'LimitExceeded|QuotaExceeded' || die "Oracle refused to create the internet address." "$(oracle_error)"
       note "Your account can't reserve an address, so this one will change if the server is replaced."
