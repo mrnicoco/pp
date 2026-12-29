@@ -411,8 +411,6 @@ with open(target, "wb") as raw, gzip.GzipFile("", "wb", fileobj=raw, mtime=0) as
             archive.add(str(path), str(path.relative_to(root)), filter=plain)
 '
 
-checksum() { python3 -c 'import base64, hashlib, sys; print(base64.b64encode(hashlib.md5(open(sys.argv[1], "rb").read()).digest()).decode())' "$1"; }
-
 check_files() {
   local file
   for file in app/server.py requirements.txt show.json setup/server.yaml; do
@@ -666,10 +664,12 @@ wait_for_app() {
   else
     note "The server looks for a new version every 5 minutes."
   fi
-  local app settings state="" polls=60
+  local found app settings state="" polls=60
   if [[ -n $new_server ]]; then polls=225; fi # 20 seconds each: 20 or 75 minutes
-  app=$(checksum "$work/app.tar.gz")
-  settings=$(checksum "$work/settings.env")
+  # Oracle's own checksums, because Cloud Shell can't always calculate this kind.
+  found=$(server_files)
+  app=$(jq -r '."server/app.tar.gz"' <<<"$found")
+  settings=$(jq -r '."server/settings.env"' <<<"$found")
   while ((polls--)); do
     if try_cloud os object get -ns "$namespace" -bn "$private_bucket" --name server/status.json --file "$work/status.json" >/dev/null; then
       state=$(jq -r --arg a "$app" --arg s "$settings" 'select(.app == $a and .settings == $s) | .state' "$work/status.json")
