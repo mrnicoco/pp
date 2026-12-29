@@ -322,7 +322,8 @@ make_permissions() {
   else
     current=$(jq -c '.data[0].statements' <<<"$policy")
     if [[ $current != "$(jq -c . <<<"$statements")" ]]; then
-      cloud iam policy update --policy-id "$(first_id <<<"$policy")" --statements "$statements" --force >/dev/null
+      cloud iam policy update --policy-id "$(first_id <<<"$policy")" --statements "$statements" --version-date "" \
+        --force >/dev/null
     fi
   fi
 
