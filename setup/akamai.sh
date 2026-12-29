@@ -188,8 +188,10 @@ write_akamai_setup() {
   openssl rsa -in "$work/server.pem" -pubout -out "$work/server.pub" 2>/dev/null
   oracle_key=$(cloud iam user api-key upload --user-id "$user_id" --key-file "$work/server.pub" | jq -r .data.fingerprint)
   write_server_setup "$user_id" "$oracle_key" "$work/server.pem"
-  jq -n --arg image "$akamai_image" --rawfile setup "$work/server.yaml" --arg pass "Aa1-$(openssl rand -hex 24)" \
-    '{image: $image, root_pass: $pass, booted: true, metadata: {user_data: ($setup | @base64)}}' >"$work/setup.json"
+  # Akamai accepts at most 16 KB. The new server unpacks it by itself.
+  gzip -9nc "$work/server.yaml" | base64 -w0 >"$work/server.packed"
+  jq -n --arg image "$akamai_image" --rawfile setup "$work/server.packed" --arg pass "Aa1-$(openssl rand -hex 24)" \
+    '{image: $image, root_pass: $pass, booted: true, metadata: {user_data: $setup}}' >"$work/setup.json"
 }
 
 # Older accounts use one kind of network connection, and newer ones another.
