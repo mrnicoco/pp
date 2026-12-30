@@ -15,6 +15,11 @@ target. Stereo MP3 and AAC of at least 128 kbps are published unchanged.
 To set it up or update it, see [setup/README.md](setup/README.md). The podcast's
 title, author and description are in `show.json`.
 
+## Make an episode
+
+[studio/](studio/README.md) turns a script into a finished episode: two AI voices, the
+theme, scenes and sound effects, mixed at Apple's loudness.
+
 ## Develop
 
 Needs Python 3.12 or later, and ffmpeg.
