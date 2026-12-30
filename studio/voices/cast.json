@@ -1,0 +1,16 @@
+{
+  "Nina": {
+    "sample": "nina.wav",
+    "words": "Attends, attends… Tu me dis que mon téléphone sait où je suis, à trois mètres près, grâce à des horloges qui volent à vingt mille kilomètres ? Non mais c'est dingue ! Et si une seule de ces horloges se trompe, il se passe quoi ?",
+    "pan": -0.12,
+    "role": "Curieuse, vive et amusée. Elle pose les questions de l'auditeur, réagit et résume.",
+    "design": "Femme française de trente ans, accent parisien standard, voix médium, douce et souriante, registre naturel sans aigus. Coanimatrice de podcast : curieuse, vive, amusée, débit rapide, ton de conversation, volume modéré, micro proche."
+  },
+  "Hugo": {
+    "sample": "hugo.wav",
+    "words": "Alors en fait, c'est assez génial. Chaque satellite répète la même chose, en boucle : voilà qui je suis, et voilà l'heure qu'il est. Ton téléphone, lui, il ne dit rien du tout.",
+    "pan": 0.12,
+    "role": "Conteur chaleureux et malicieux. Il explique, donne des images concrètes et ménage le suspense.",
+    "design": "Voix masculine française de baryton, trente-huit ans, accent parisien standard. Raconte une histoire passionnante à un ami, au micro d'un studio radio : débit vif, relances, malice, sourire dans la voix, volume de conversation, registre grave."
+  }
+}
